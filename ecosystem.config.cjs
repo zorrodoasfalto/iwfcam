@@ -3,7 +3,7 @@ module.exports = {
     {
       name: "iwfcam-1",
       cwd: "/home/leandro/www/iwfcam",
-      script: "./iwfcam-jtb9-v17",
+      script: "./iwfcam-jtb9-v18",
       interpreter: "none",
       args: [
         "--ip", "192.168.2.3",

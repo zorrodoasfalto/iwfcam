@@ -392,70 +392,148 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 	binary.LittleEndian.PutUint32(helloReq[20:24], sess.ClientID)
 	binary.LittleEndian.PutUint32(helloReq[28:32], sess.CamID)
 
-	ready := false
-	sawStage1 := false
-	helloAttempts := 0
+	// V18: try every useful direct path with the SAME UDP socket/NAT mapping.
+	// The working app performs the cloud relay/bootstrap first, then starts the
+	// direct 2TEG hello. LAN is preferred; camPublic is the automatic fallback.
 	bufHS := make([]byte, 4096)
-	hsDeadline := time.Now().Add(8 * time.Second)
-	nextHello := time.Time{}
 
-	for !ready && time.Now().Before(hsDeadline) {
-		select {
-		case <-stop:
-			return fmt.Errorf("encerrando")
-		default:
-		}
-
-		if !sawStage1 && helloAttempts < 4 && (nextHello.IsZero() || time.Now().After(nextHello)) {
-			helloAttempts++
-			log.Printf("P2P: hello stage=0 counter=10 tentativa=%d", helloAttempts)
-			sendPacket("hello", helloReq)
-			nextHello = time.Now().Add(1200 * time.Millisecond)
-		}
-
-		readUntil := time.Now().Add(450 * time.Millisecond)
-		if readUntil.After(hsDeadline) {
-			readUntil = hsDeadline
-		}
-		_ = conn.SetReadDeadline(readUntil)
-
-		n, remote, e := conn.ReadFromUDP(bufHS)
-		if e != nil {
-			continue
-		}
-		if !remote.IP.Equal(net.ParseIP(cfg.camIP)) || n < 32 || string(bufHS[:4]) != "2TEG" {
-			continue
-		}
-		if binary.LittleEndian.Uint16(bufHS[4:6]) != 0 {
-			continue
-		}
-
-		stage := binary.LittleEndian.Uint32(bufHS[8:12])
-		counter := binary.LittleEndian.Uint32(bufHS[12:16])
-		log.Printf("P2P RX: stage=%d counter=%d", stage, counter)
-
-		if stage == 1 {
-			sawStage1 = true
-			echo := append([]byte(nil), bufHS[:n]...)
-			_, _ = conn.WriteToUDP(echo, camAddr)
-
-			if counter == 9 && !bootstrapSent {
-				sendDirectBootstrap()
-			}
-			continue
-		}
-
-		if stage == 2 {
-			ready = true
-			break
-		}
+	publicAddr := &net.UDPAddr{
+		IP:   append(net.IP(nil), sess.CamPublicIP...),
+		Port: int(sess.CamPublicPort),
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	validPublic := publicAddr.IP.To4() != nil &&
+		!publicAddr.IP.Equal(net.IPv4zero) &&
+		!publicAddr.IP.Equal(net.IPv4bcast) &&
+		publicAddr.IP.To4()[0] != 255 &&
+		publicAddr.Port > 0
+
+	isKnownCameraIP := func(ip net.IP) bool {
+		if ip.Equal(net.ParseIP(cfg.camIP)) {
+			return true
+		}
+		return validPublic && ip.Equal(publicAddr.IP)
+	}
+
+	tryHandshake := func(label string, endpoint *net.UDPAddr, maxAttempts int, maxDuration time.Duration, prime bool) bool {
+		if endpoint == nil || endpoint.IP == nil || endpoint.Port <= 0 {
+			return false
+		}
+
+		camAddr = &net.UDPAddr{IP: append(net.IP(nil), endpoint.IP...), Port: endpoint.Port}
+		log.Printf("P2P[%s]: tentando endpoint %s", label, camAddr)
+
+		if prime {
+			log.Printf("P2P[%s]: prime direto x2 -> %s", label, camAddr)
+			sendPacket("connect prime #1", connectReq)
+			time.Sleep(3 * time.Millisecond)
+			sendPacket("connect prime #2", connectReq)
+		}
+
+		ready := false
+		sawStage1 := false
+		helloAttempts := 0
+		hsDeadline := time.Now().Add(maxDuration)
+		nextHello := time.Time{}
+
+		for !ready && time.Now().Before(hsDeadline) {
+			select {
+			case <-stop:
+				return false
+			default:
+			}
+
+			if !sawStage1 && helloAttempts < maxAttempts && (nextHello.IsZero() || time.Now().After(nextHello)) {
+				helloAttempts++
+				log.Printf("P2P[%s]: hello stage=0 counter=10 tentativa=%d -> %s", label, helloAttempts, camAddr)
+				sendPacket("hello", helloReq)
+				nextHello = time.Now().Add(1200 * time.Millisecond)
+			}
+
+			readUntil := time.Now().Add(450 * time.Millisecond)
+			if readUntil.After(hsDeadline) {
+				readUntil = hsDeadline
+			}
+			_ = conn.SetReadDeadline(readUntil)
+
+			n, remote, e := conn.ReadFromUDP(bufHS)
+			if e != nil {
+				continue
+			}
+			if n < 32 || string(bufHS[:4]) != "2TEG" {
+				continue
+			}
+
+			// Accept a response from either known camera endpoint. This matters
+			// during NAT punch: while trying one candidate, the answer can arrive
+			// from the other one. Once it answers, that exact source becomes active.
+			if !isKnownCameraIP(remote.IP) {
+				continue
+			}
+			if binary.LittleEndian.Uint16(bufHS[4:6]) != 0 {
+				continue
+			}
+
+			stage := binary.LittleEndian.Uint32(bufHS[8:12])
+			counter := binary.LittleEndian.Uint32(bufHS[12:16])
+			log.Printf("P2P[%s] RX: de=%s stage=%d counter=%d", label, remote, stage, counter)
+
+			if stage == 1 {
+				sawStage1 = true
+				camAddr = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port}
+				echo := append([]byte(nil), bufHS[:n]...)
+				_, _ = conn.WriteToUDP(echo, camAddr)
+				log.Printf("P2P[%s]: eco imediato stage1/counter=%d -> %s", label, counter, camAddr)
+
+				// Keep the V16/V17 direct bootstrap that was proven to work, while
+				// V18 also restores the relay bootstrap before this handshake.
+				if counter == 9 && !bootstrapSent {
+					sendDirectBootstrap()
+				}
+				continue
+			}
+
+			if stage == 2 {
+				camAddr = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port}
+				ready = true
+				log.Printf("P2P[%s]: stage2/counter=%d => sessao estabelecida em %s", label, counter, camAddr)
+				break
+			}
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+
+		if !ready {
+			log.Printf("P2P[%s]: sem handshake em %s", label, endpoint)
+		}
+		return ready
+	}
+
+	lanAddr := &net.UDPAddr{IP: net.ParseIP(cfg.camIP), Port: cameraPort}
+	ready := tryHandshake("LAN", lanAddr, 4, 6*time.Second, false)
+
+	if !ready && validPublic {
+		log.Printf("P2P: LAN nao respondeu; fallback automatico para camPublic=%s", publicAddr)
+		ready = tryHandshake("PUBLIC", publicAddr, 4, 6*time.Second, true)
+	}
 
 	if !ready {
-		return fmt.Errorf("P2P: handshake direto nao concluiu")
+		// Last fallback: refresh the exact relay authorization/bootstrap burst seen
+		// in the working app capture, then retry both direct paths. The media still
+		// remains direct; the relay is used to prepare/authorize the peer session.
+		log.Printf("P2P: LAN/PUBLIC falharam; renovando NAT punch + relay bootstrap")
+		_, _ = conn.WriteToUDP(buildCloudPunch(sess), sess.Server)
+		sendRelayBootstrap(conn, sess)
+		time.Sleep(120 * time.Millisecond)
+
+		ready = tryHandshake("LAN-RETRY", lanAddr, 2, 3*time.Second, true)
+		if !ready && validPublic {
+			ready = tryHandshake("PUBLIC-RETRY", publicAddr, 3, 4*time.Second, true)
+		}
 	}
-	log.Printf("P2P: handshake concluido")
+
+	if !ready {
+		return fmt.Errorf("P2P: nenhum endpoint respondeu (LAN=%s public=%s)", lanAddr, publicAddr)
+	}
+	log.Printf("P2P: handshake concluido; endpoint ativo=%s", camAddr)
 
 	if !bootstrapSent {
 		sendDirectBootstrap()
@@ -570,7 +648,7 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 			return fmt.Errorf("UDP RX: %w", err)
 		}
 
-		if !remote.IP.Equal(net.ParseIP(cfg.camIP)) || n < 24 || string(buf[:4]) != "2TEG" {
+		if !remote.IP.Equal(camAddr.IP) || n < 24 || string(buf[:4]) != "2TEG" {
 			continue
 		}
 		if binary.LittleEndian.Uint16(buf[4:6]) != 3 {
@@ -744,7 +822,7 @@ func main() {
 		reconnectDelaySec = 1
 	}
 
-	log.Printf("IWFCam H264 bridge V17 self-healing: camera=%s", camIP)
+	log.Printf("IWFCam H264 bridge V18 multi-path self-healing: camera=%s", camIP)
 
 	server := &gortsplib.Server{RTSPAddress: ":" + rtspPort}
 	handler := &serverHandler{}

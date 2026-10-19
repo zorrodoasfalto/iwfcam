@@ -434,12 +434,14 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 			log.Printf("CLOUD: NAT punch cmd6 enviado")
 		}
 
-		if cmd == 6 {
-			// V15: cmd6 only completes the cloud rendezvous/NAT-punch phase.
-			// The AVAPI/bootstrap packets are NOT sent through the cloud relay.
-			// They are sent directly to the camera socket by main.go after
-			// stage1/counter9 is observed on the direct P2P path.
-			log.Printf("CLOUD: cmd6 recebido; rendezvous concluido, bootstrap ficara no socket direto")
+		if cmd == 6 && !sentBootstrap {
+			// V18: restore the exact order seen in the working iWFCam capture:
+			// cloud cmd6 -> relay bootstrap burst -> direct 2TEG hello.
+			// Some camera states ignore the direct hello if this authorization/bootstrap
+			// phase was skipped. V15-V17 intentionally skipped it; V18 restores it.
+			sendRelayBootstrap(conn, sess)
+			sentBootstrap = true
+			log.Printf("CLOUD: cmd6 recebido; relay bootstrap V18 enviado antes do P2P direto")
 			break
 		}
 	}
@@ -462,7 +464,12 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 		log.Printf("CLOUD: relay inicial enviado (fallback)")
 	}
 	if !sentBootstrap {
-		log.Printf("CLOUD: bootstrap cloud DESATIVADO na V15; sera enviado diretamente para a camera")
+		// If cmd6 did not arrive in time, do not start direct P2P without the
+		// relay bootstrap. The working app capture sends this burst immediately
+		// before the direct hello.
+		sendRelayBootstrap(conn, sess)
+		sentBootstrap = true
+		log.Printf("CLOUD: relay bootstrap V18 enviado por timeout/fallback")
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	return sess, nil
