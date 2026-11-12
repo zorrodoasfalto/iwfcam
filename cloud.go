@@ -154,6 +154,32 @@ func parseCloudSessionPacket(p []byte, remote *net.UDPAddr) (cloudSession, bool)
 	return s, true
 }
 
+// validateCloudSession rejects session packets that parse correctly but are not
+// usable for this camera. Non-authoritative cloud servers can answer with a
+// long packet that has bogus fields (observed: camPublic=255.0.0.0:65280 and
+// someone else's clientID), and using it only wastes a full handshake cycle.
+func validateCloudSession(s cloudSession, camID uint32) error {
+	if s.CamID != camID {
+		return fmt.Errorf("camID 0x%08x nao e o desta camera (0x%08x)", s.CamID, camID)
+	}
+	ip := s.CamPublicIP.To4()
+	if ip == nil || ip[0] == 0 || ip[0] >= 224 {
+		return fmt.Errorf("camPublic invalido %s:%d", s.CamPublicIP, s.CamPublicPort)
+	}
+	return nil
+}
+
+// isRelayedMedia reports whether p is a cloud relay packet (1TEG cmd=9) that
+// carries a camera media packet (inner 2TEG type=3), i.e. audio/video that
+// travelled through the vendor cloud instead of the direct path.
+func isRelayedMedia(p []byte) bool {
+	return len(p) >= 36 &&
+		string(p[:4]) == "1TEG" &&
+		binary.LittleEndian.Uint16(p[4:6]) == 9 &&
+		string(p[28:32]) == "2TEG" &&
+		binary.LittleEndian.Uint16(p[32:34]) == 3
+}
+
 func relayInner0(stage uint32) []byte {
 	b := []byte{
 		0x32, 0x54, 0x45, 0x47, 0x01, 0x00, 0x1c, 0x00,
@@ -193,7 +219,7 @@ func sendRelayBootstrap(conn *net.UDPConn, sess cloudSession) {
 	labels := []string{"cmd0", "cmd13", "cmd14", "cmd15a0", "cmd15a2", "cmd21"}
 	for i, inner := range seq {
 		_, _ = conn.WriteToUDP(buildRelay(sess, inner), sess.Server)
-		log.Printf("CLOUD: relay bootstrap %s enviado (relayID=%d innerStage=%d)", labels[i], sess.RelayID, stage)
+		dbg("CLOUD: relay bootstrap %s enviado (relayID=%d innerStage=%d)", labels[i], sess.RelayID, stage)
 		if i != len(seq)-1 {
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -228,7 +254,7 @@ func cloudCandidates(host string) []*net.UDPAddr {
 	return out
 }
 
-func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, uid, hash, host string, afterPreflight func()) (cloudSession, error) {
+func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID, clientID uint32, uid, hash, host string, afterPreflight func()) (cloudSession, error) {
 	cands := cloudCandidates(host)
 	if len(cands) == 0 {
 		return cloudSession{}, fmt.Errorf("nenhum servidor cloud resolvido")
@@ -237,14 +263,14 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 
 	// V8: the real app does this cmd=3 preflight BEFORE registration.
 	// The earlier bridge skipped it, and the cloud ignored the registration.
-	const capturedClientID uint32 = 0x00108a82
-	probe, err := buildCloudProbe(localIP, localPort, camID, capturedClientID)
+	// clientID comes from --client-id (default: the ID captured from the app).
+	probe, err := buildCloudProbe(localIP, localPort, camID, clientID)
 	if err != nil {
 		return cloudSession{}, err
 	}
-	log.Printf("CLOUD: preflight cmd3 clientID=0x%08x em %d servidor(es)", capturedClientID, len(cands))
+	log.Printf("CLOUD: preflight cmd3 clientID=0x%08x em %d servidor(es)", clientID, len(cands))
 	for _, a := range cands {
-		log.Printf("CLOUD: PREFLIGHT -> %s", a)
+		dbg("CLOUD: PREFLIGHT -> %s", a)
 		_, _ = conn.WriteToUDP(probe, a)
 	}
 
@@ -263,14 +289,29 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 		prefix := string(buf[:4])
 		if prefix == "1TEG" {
 			cmd := binary.LittleEndian.Uint16(buf[4:6])
-			log.Printf("CLOUD PREFLIGHT RX: %s cmd=%d len=%d hex=%x", remote, cmd, n, buf[:minInt(n, 64)])
+			dbg("CLOUD PREFLIGHT RX: %s cmd=%d len=%d hex=%x", remote, cmd, n, buf[:minInt(n, 64)])
 			if cmd == 2 && n >= 160 {
 				if ps, ok := parseCloudSessionPacket(buf[:n], remote); ok {
+					// The preflight carries our clientID, so a session that is
+					// really ours echoes it back.
+					if ps.ClientID != clientID {
+						log.Printf("CLOUD: sessao do preflight de %s rejeitada: clientID 0x%08x nao e o enviado (0x%08x)",
+							remote, ps.ClientID, clientID)
+						continue
+					}
+					if err := validateCloudSession(ps, camID); err != nil {
+						log.Printf("CLOUD: sessao do preflight de %s rejeitada: %v", remote, err)
+						continue
+					}
 					if preferred == nil {
 						preferred = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port}
 						preflightSess = ps
-						log.Printf("CLOUD: sessao valida no preflight: server=%s clientID=0x%08x camID=0x%08x camPublic=%s:%d selfPublic=%s:%d",
+						dbg("CLOUD: sessao valida no preflight: server=%s clientID=0x%08x camID=0x%08x camPublic=%s:%d selfPublic=%s:%d",
 							ps.Server, ps.ClientID, ps.CamID, ps.CamPublicIP, ps.CamPublicPort, ps.SelfPublicIP, ps.SelfPublicPort)
+						// A valid session is in hand: stop waiting out the full window
+						// and only drain the other servers' short replies briefly.
+						deadline = time.Now().Add(250 * time.Millisecond)
+						_ = conn.SetReadDeadline(deadline)
 					}
 				}
 			}
@@ -286,20 +327,26 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 
 	// The app also asks the 0TEG directory servers before registration.
 	lookup := buildZeroTEGLookup(uid)
-	for _, s := range []string{"47.105.85.47", "47.254.26.168", "47.251.51.63", "8.216.32.7"} {
+	dirServers := []string{"47.105.85.47", "47.254.26.168", "47.251.51.63", "8.216.32.7"}
+	for _, s := range dirServers {
 		a := &net.UDPAddr{IP: net.ParseIP(s), Port: 10101}
 		_, _ = conn.WriteToUDP(lookup, a)
-		log.Printf("CLOUD: 0TEG lookup -> %s", a)
+		dbg("CLOUD: 0TEG lookup -> %s", a)
 	}
-	// Drain a few directory replies so they don't contaminate the next phase.
+	// Drain the directory replies so they don't contaminate the next phase.
+	// Stop as soon as every directory server has answered.
 	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	for {
+	dirReplies := 0
+	for dirReplies < len(dirServers) {
 		n, remote, e := conn.ReadFromUDP(buf)
 		if e != nil {
 			break
 		}
 		if n >= 8 {
-			log.Printf("CLOUD DIR RX: %s prefix=%q len=%d", remote, string(buf[:4]), n)
+			dbg("CLOUD DIR RX: %s prefix=%q len=%d", remote, string(buf[:4]), n)
+			if string(buf[:4]) == "0TEG" {
+				dirReplies++
+			}
 		}
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -316,14 +363,14 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 	var ordered []*net.UDPAddr
 	if preferred != nil {
 		ordered = append(ordered, &net.UDPAddr{IP: append(net.IP(nil), preferred.IP...), Port: 10102})
-		log.Printf("CLOUD: preflight escolheu servidor autoritativo %s; REG sera enviado somente a ele", ordered[0])
+		dbg("CLOUD: preflight escolheu servidor autoritativo %s; REG sera enviado somente a ele", ordered[0])
 	} else {
 		ordered = append(ordered, cands...)
 	}
 
-	log.Printf("CLOUD: registrando UID=%s camID=0x%08x em %d servidor(es)", uid, camID, len(ordered))
+	dbg("CLOUD: registrando UID=%s camID=0x%08x em %d servidor(es)", uid, camID, len(ordered))
 	for _, a := range ordered {
-		log.Printf("CLOUD: REG -> %s", a)
+		dbg("CLOUD: REG -> %s", a)
 		_, _ = conn.WriteToUDP(req, a)
 	}
 
@@ -343,19 +390,34 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 			continue
 		}
 		cmd := binary.LittleEndian.Uint16(buf[4:6])
-		log.Printf("CLOUD REG RX: %s cmd=%d len=%d hex=%x", remote, cmd, n, buf[:minInt(n, 64)])
+		dbg("CLOUD REG RX: %s cmd=%d len=%d hex=%x", remote, cmd, n, buf[:minInt(n, 64)])
+		if cmd == 2 && preflightSess.Server != nil && remote.IP.Equal(preflightSess.Server.IP) {
+			// The full preflight response already gave us the correct clientID,
+			// camID and public endpoints and stays authoritative. REG is only an
+			// acknowledgement in the captures we are reproducing, so once the
+			// authoritative server has answered there is nothing left to wait for.
+			dbg("CLOUD: REG confirmado por %s; mantendo sessao autoritativa do PREFLIGHT", remote)
+			break
+		}
 		if cmd != 2 || n < 160 {
 			continue
 		}
 		if rs, ok := parseCloudSessionPacket(buf[:n], remote); ok {
 			if preflightSess.Server != nil {
-				// The full preflight response already gave us the correct clientID,
-				// camID and public endpoints. Keep it authoritative. REG is only
-				// acknowledgement/continuation in the captures we are reproducing.
-				log.Printf("CLOUD: REG longo recebido de %s, mas mantendo sessao autoritativa do PREFLIGHT", remote)
-				log.Printf("CLOUD: REG candidato clientID=0x%08x camID=0x%08x camPublic=%s:%d selfPublic=%s:%d",
-					rs.ClientID, rs.CamID, rs.CamPublicIP, rs.CamPublicPort, rs.SelfPublicIP, rs.SelfPublicPort)
+				// Long REG reply from a non-authoritative server: never let it
+				// replace the preflight session (observed: camPublic=255.0.0.0:65280).
+				dbg("CLOUD: REG longo de %s ignorado: clientID=0x%08x camID=0x%08x camPublic=%s:%d selfPublic=%s:%d",
+					remote, rs.ClientID, rs.CamID, rs.CamPublicIP, rs.CamPublicPort, rs.SelfPublicIP, rs.SelfPublicPort)
 				continue
+			}
+			if err := validateCloudSession(rs, camID); err != nil {
+				log.Printf("CLOUD: sessao do REG de %s rejeitada: %v (clientID devolvido=0x%08x)", remote, err, rs.ClientID)
+				continue
+			}
+			// The REG request does not carry a clientID, so a different one here
+			// is not proof of a bad session; make it visible instead of rejecting.
+			if rs.ClientID != clientID {
+				log.Printf("CLOUD: REG de %s devolveu clientID 0x%08x, diferente do configurado (0x%08x)", remote, rs.ClientID, clientID)
 			}
 			sess = rs
 			log.Printf("CLOUD: escolhido pelo REG=%s clientID=0x%08x camID=0x%08x camPublic=%s:%d selfPublic=%s:%d",
@@ -365,7 +427,6 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 	}
 	if preflightSess.Server != nil {
 		sess = preflightSess
-		log.Printf("CLOUD: usando sessao autoritativa do PREFLIGHT")
 		log.Printf("CLOUD: escolhido=%s clientID=0x%08x camID=0x%08x camPublic=%s:%d selfPublic=%s:%d",
 			sess.Server, sess.ClientID, sess.CamID, sess.CamPublicIP, sess.CamPublicPort, sess.SelfPublicIP, sess.SelfPublicPort)
 	}
@@ -376,8 +437,10 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 
 	c4 := buildCloudConnect(sess, localIP, localPort, hash)
 	_, _ = conn.WriteToUDP(c4, sess.Server)
-	log.Printf("CLOUD: CONNECT cmd4 -> %s", sess.Server)
+	dbg("CLOUD: CONNECT cmd4 -> %s", sess.Server)
 
+	relayedMediaPkts := 0
+	relayedMediaBytes := 0
 	sentPunch := false
 	sentRelayInitial := false
 	sentBootstrap := false // V15: intentionally remains false; direct bootstrap is in main.go
@@ -407,13 +470,18 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 		}
 
 		cmd := binary.LittleEndian.Uint16(buf[4:6])
-		log.Printf("CLOUD RX: %s cmd=%d len=%d hex=%x", remote, cmd, n, buf[:minInt(n, 64)])
+		dbg("CLOUD RX: %s cmd=%d len=%d hex=%x", remote, cmd, n, buf[:minInt(n, 64)])
+
+		if isRelayedMedia(buf[:n]) {
+			relayedMediaPkts++
+			relayedMediaBytes += n
+		}
 
 		if cmd == 9 && n >= 28 {
 			rid := binary.LittleEndian.Uint32(buf[12:16])
 			if rid != 0 && sess.RelayID == 0 {
 				sess.RelayID = rid
-				log.Printf("CLOUD: relayID dinamico=%d", sess.RelayID)
+				dbg("CLOUD: relayID dinamico=%d", sess.RelayID)
 			}
 			if !sentRelayInitial {
 				_, _ = conn.WriteToUDP(buildRelay(sess, relayInner0(func() uint32 {
@@ -423,7 +491,7 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 					return 1
 				}())), sess.Server)
 				sentRelayInitial = true
-				log.Printf("CLOUD: relay inicial enviado (relayID=%d)", sess.RelayID)
+				dbg("CLOUD: relay inicial enviado (relayID=%d)", sess.RelayID)
 			}
 		}
 
@@ -431,7 +499,7 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 			punch := buildCloudPunch(sess)
 			_, _ = conn.WriteToUDP(punch, sess.Server)
 			sentPunch = true
-			log.Printf("CLOUD: NAT punch cmd6 enviado")
+			dbg("CLOUD: NAT punch cmd6 enviado")
 		}
 
 		if cmd == 6 && !sentBootstrap {
@@ -441,9 +509,14 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 			// phase was skipped. V15-V17 intentionally skipped it; V18 restores it.
 			sendRelayBootstrap(conn, sess)
 			sentBootstrap = true
-			log.Printf("CLOUD: cmd6 recebido; relay bootstrap V18 enviado antes do P2P direto")
+			log.Printf("CLOUD: cmd6 recebido; relay bootstrap enviado antes do P2P direto (relayID=%d)", sess.RelayID)
 			break
 		}
+	}
+
+	if relayedMediaPkts > 0 {
+		log.Printf("CLOUD: a camera enviou midia pelo relay da nuvem durante o setup: %d pkts / %d KB",
+			relayedMediaPkts, relayedMediaBytes/1024)
 	}
 
 	if !sentPunch {
@@ -469,7 +542,7 @@ func cloudSetup(conn *net.UDPConn, localIP net.IP, localPort int, camID uint32, 
 		// before the direct hello.
 		sendRelayBootstrap(conn, sess)
 		sentBootstrap = true
-		log.Printf("CLOUD: relay bootstrap V18 enviado por timeout/fallback")
+		log.Printf("CLOUD: relay bootstrap enviado por timeout/fallback")
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	return sess, nil

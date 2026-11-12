@@ -16,16 +16,28 @@ import (
 	"github.com/bluenviron/gortsplib/v4/pkg/base"
 	"github.com/bluenviron/gortsplib/v4/pkg/description"
 	"github.com/bluenviron/gortsplib/v4/pkg/format"
+	"github.com/bluenviron/gortsplib/v4/pkg/format/rtph264"
+	"github.com/bluenviron/gortsplib/v4/pkg/format/rtplpcm"
 	"github.com/bluenviron/gortsplib/v4/pkg/rtptime"
 	"github.com/bluenviron/mediacommon/pkg/codecs/h264"
 )
+
+// debugLog enables the verbose protocol trace (per-packet lines and hex dumps).
+// It is off by default so long outages do not flood the PM2 log.
+var debugLog bool
+
+func dbg(format string, args ...any) {
+	if debugLog {
+		log.Printf(format, args...)
+	}
+}
 
 type serverHandler struct {
 	stream *gortsplib.ServerStream
 }
 
 func (h *serverHandler) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
-	log.Printf("RTSP: DESCRIBE path=%q", ctx.Path)
+	dbg("RTSP: DESCRIBE path=%q", ctx.Path)
 
 	// This bridge exposes a single stream only. Do not reject by ctx.Path:
 	// depending on the RTSP request/library normalization, the same URL can
@@ -39,7 +51,7 @@ func (h *serverHandler) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (*
 }
 
 func (h *serverHandler) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
-	log.Printf("RTSP: SETUP path=%q", ctx.Path)
+	dbg("RTSP: SETUP path=%q", ctx.Path)
 
 	// Single-stream server: any SETUP that reaches this handler uses this stream.
 	if h.stream == nil {
@@ -191,6 +203,7 @@ type bridgeConfig struct {
 	passwordHash string
 	deviceUID    string
 	camID        uint32
+	clientID     uint32
 	cloudHost    string
 	mediaTimeout time.Duration
 }
@@ -202,6 +215,42 @@ type rtspRuntime struct {
 	videoFormat *format.H264
 	audioFormat *format.G711
 	dump        *os.File
+
+	// The RTP encoders and clocks are created once per process, not once per
+	// camera session. That keeps SSRC, sequence numbers and timestamps
+	// continuous for RTSP clients while the camera/P2P session is renegotiated.
+	videoEncoder *rtph264.Encoder
+	audioEncoder *rtplpcm.Encoder
+	videoTime    *rtptime.Encoder
+	start        time.Time
+	audioTS      uint32
+	audioStarted bool
+}
+
+// syncAudioClock keeps the sample-counted audio timestamp aligned with the
+// process clock used for video. It only ever moves forward: after a reconnect
+// gap or lost audio blocks the timestamp jumps ahead to "now" instead of
+// lagging behind the video timeline.
+func (m *rtspRuntime) syncAudioClock() {
+	rate := uint64(m.audioFormat.SampleRate)
+	wall := uint32(uint64(time.Since(m.start).Milliseconds()) * rate / 1000)
+	if !m.audioStarted || int32(wall-m.audioTS) > int32(rate/2) {
+		m.audioTS = wall
+		m.audioStarted = true
+	}
+}
+
+// backoffDelay doubles the base delay for every consecutive failed session,
+// capped at max.
+func backoffDelay(base, max time.Duration, failures int) time.Duration {
+	d := base
+	for i := 1; i < failures && d < max; i++ {
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	return d
 }
 
 func discoverCameraPort(camIP string) (int, error) {
@@ -219,7 +268,7 @@ func discoverCameraPort(camIP string) (int, error) {
 	defer discConn.Close()
 
 	for attempt := 1; attempt <= 5; attempt++ {
-		log.Printf("DISC 1TEG: GET_UDP_INFO tentativa %d -> %s (socket local %s)", attempt, cmdAddr.String(), discConn.LocalAddr())
+		dbg("DISC 1TEG: GET_UDP_INFO tentativa %d -> %s (socket local %s)", attempt, cmdAddr.String(), discConn.LocalAddr())
 		_, _ = discConn.WriteToUDP(getUDPInfo, cmdAddr)
 		_ = discConn.SetReadDeadline(time.Now().Add(1200 * time.Millisecond))
 
@@ -243,12 +292,15 @@ func discoverCameraPort(camIP string) (int, error) {
 	return 0, fmt.Errorf("DISC 1TEG: nao consegui descobrir a porta UDP da camera")
 }
 
-func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}) error {
+// runCameraSession runs one camera/P2P session until it fails or stop closes.
+// It returns for how long the session actually published H264, which the
+// caller uses to decide between a quick retry and a backoff.
+func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}) (time.Duration, error) {
 	cameraPort := cfg.streamPort
 	if cameraPort == 0 {
 		p, err := discoverCameraPort(cfg.camIP)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		cameraPort = p
 	}
@@ -258,7 +310,7 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 		log.Printf("SESSION: UDP local %d ocupado (%v); usando porta aleatoria", cfg.localPort, err)
 		conn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 		if err != nil {
-			return fmt.Errorf("abrindo socket UDP: %w", err)
+			return 0, fmt.Errorf("abrindo socket UDP: %w", err)
 		}
 	}
 	defer conn.Close()
@@ -283,7 +335,7 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 		0x00, 0x00, 0x00, 0x00,
 	}
 	afterPreflight := func() {
-		log.Printf("FLOW: preflight concluido -> prime direto x2")
+		dbg("FLOW: preflight concluido -> prime direto x2")
 		sendPacket("connect prime #1", connectReq)
 		time.Sleep(3 * time.Millisecond)
 		sendPacket("connect prime #2", connectReq)
@@ -294,13 +346,14 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 		net.ParseIP(localIP),
 		actualLocalPort,
 		cfg.camID,
+		cfg.clientID,
 		cfg.deviceUID,
 		cfg.passwordHash,
 		cfg.cloudHost,
 		afterPreflight,
 	)
 	if err != nil {
-		return fmt.Errorf("CLOUD: %w", err)
+		return 0, fmt.Errorf("CLOUD: %w", err)
 	}
 
 	sessionID := sess.RelayID
@@ -368,7 +421,7 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 			return
 		}
 		bootstrapSent = true
-		log.Printf("DIRECT BOOTSTRAP: enviando para %s", camAddr)
+		dbg("DIRECT BOOTSTRAP: enviando para %s", camAddr)
 
 		for _, p := range directBootstrap {
 			sendPacket("bootstrap", p)
@@ -423,7 +476,7 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 		log.Printf("P2P[%s]: tentando endpoint %s", label, camAddr)
 
 		if prime {
-			log.Printf("P2P[%s]: prime direto x2 -> %s", label, camAddr)
+			dbg("P2P[%s]: prime direto x2 -> %s", label, camAddr)
 			sendPacket("connect prime #1", connectReq)
 			time.Sleep(3 * time.Millisecond)
 			sendPacket("connect prime #2", connectReq)
@@ -444,7 +497,7 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 
 			if !sawStage1 && helloAttempts < maxAttempts && (nextHello.IsZero() || time.Now().After(nextHello)) {
 				helloAttempts++
-				log.Printf("P2P[%s]: hello stage=0 counter=10 tentativa=%d -> %s", label, helloAttempts, camAddr)
+				dbg("P2P[%s]: hello stage=0 counter=10 tentativa=%d -> %s", label, helloAttempts, camAddr)
 				sendPacket("hello", helloReq)
 				nextHello = time.Now().Add(1200 * time.Millisecond)
 			}
@@ -475,14 +528,14 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 
 			stage := binary.LittleEndian.Uint32(bufHS[8:12])
 			counter := binary.LittleEndian.Uint32(bufHS[12:16])
-			log.Printf("P2P[%s] RX: de=%s stage=%d counter=%d", label, remote, stage, counter)
+			dbg("P2P[%s] RX: de=%s stage=%d counter=%d", label, remote, stage, counter)
 
 			if stage == 1 {
 				sawStage1 = true
 				camAddr = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port}
 				echo := append([]byte(nil), bufHS[:n]...)
 				_, _ = conn.WriteToUDP(echo, camAddr)
-				log.Printf("P2P[%s]: eco imediato stage1/counter=%d -> %s", label, counter, camAddr)
+				dbg("P2P[%s]: eco imediato stage1/counter=%d -> %s", label, counter, camAddr)
 
 				// Keep the V16/V17 direct bootstrap that was proven to work, while
 				// V18 also restores the relay bootstrap before this handshake.
@@ -531,7 +584,7 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 	}
 
 	if !ready {
-		return fmt.Errorf("P2P: nenhum endpoint respondeu (LAN=%s public=%s)", lanAddr, publicAddr)
+		return 0, fmt.Errorf("P2P: nenhum endpoint respondeu (LAN=%s public=%s)", lanAddr, publicAddr)
 	}
 	log.Printf("P2P: handshake concluido; endpoint ativo=%s", camAddr)
 
@@ -573,21 +626,6 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 		}
 	}()
 
-	videoEncoder, err := media.videoFormat.CreateEncoder()
-	if err != nil {
-		return fmt.Errorf("video encoder: %w", err)
-	}
-	audioEncoder, err := media.audioFormat.CreateEncoder()
-	if err != nil {
-		return fmt.Errorf("audio encoder: %w", err)
-	}
-	videoTime := &rtptime.Encoder{ClockRate: media.videoFormat.ClockRate()}
-	if err := videoTime.Initialize(); err != nil {
-		return fmt.Errorf("rtptime: %w", err)
-	}
-	sessionStart := time.Now()
-	var audioTimestamp uint32
-
 	ackFPS := byte(1)
 	fpsWindowStart := time.Now()
 	fpsFrames := 0
@@ -623,35 +661,81 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 
 	frames := make(map[uint16]*videoFrame)
 	var sps, pps []byte
-	lastGoodVideo := time.Now()
-	lastStatus := time.Now()
+	sessionBegin := time.Now()
+	lastGoodVideo := sessionBegin
+	lastStatus := sessionBegin
+	var firstVideo time.Time
 	buf := make([]byte, 65535)
+
+	// Counters for the current STATUS window and totals for the whole session.
+	var stVideo, stIncomplete, stAudio, stRelayPkts, stRelayBytes, stOther int
+	var totVideo, totRelayPkts, totRelayBytes int
+	ctrlLogged := 0
+
+	finish := func(err error) (time.Duration, error) {
+		var healthy time.Duration
+		if !firstVideo.IsZero() {
+			healthy = lastGoodVideo.Sub(firstVideo)
+		}
+		log.Printf("SESSION: resumo: H264 por %s, %d quadros; relay da nuvem: %d pkts / %d KB",
+			healthy.Round(time.Second), totVideo, totRelayPkts, totRelayBytes/1024)
+		return healthy, err
+	}
 
 	log.Printf("RECOVERY: monitor interno ativo; timeout H264=%s", cfg.mediaTimeout)
 
 	for {
 		select {
 		case <-stop:
-			return fmt.Errorf("encerrando")
+			return finish(fmt.Errorf("encerrando"))
 		default:
 		}
 
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		// Watchdog and status run on every iteration, before the read, so they
+		// cannot be starved by packets that are skipped below (cloud relay
+		// traffic, control replies, other sources).
+		now := time.Now()
+		if now.Sub(lastGoodVideo) > cfg.mediaTimeout {
+			return finish(fmt.Errorf("sem H264 valido por %s", now.Sub(lastGoodVideo).Round(time.Second)))
+		}
+		if now.Sub(lastStatus) >= 10*time.Second {
+			log.Printf("STATUS: %.1f fps; quadros=%d incompletos=%d audio=%d; relay nuvem=%d pkts/%d KB; outros=%d; ultimo H264 ha %s",
+				float64(stVideo)/now.Sub(lastStatus).Seconds(), stVideo, stIncomplete, stAudio,
+				stRelayPkts, stRelayBytes/1024, stOther, now.Sub(lastGoodVideo).Round(time.Second))
+			stVideo, stIncomplete, stAudio, stRelayPkts, stRelayBytes, stOther = 0, 0, 0, 0, 0, 0
+			lastStatus = now
+		}
+
+		_ = conn.SetReadDeadline(now.Add(time.Second))
 		n, remote, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				if time.Since(lastGoodVideo) > cfg.mediaTimeout {
-					return fmt.Errorf("sem H264 valido por %s", time.Since(lastGoodVideo).Round(time.Second))
-				}
 				continue
 			}
-			return fmt.Errorf("UDP RX: %w", err)
+			return finish(fmt.Errorf("UDP RX: %w", err))
 		}
 
-		if !remote.IP.Equal(camAddr.IP) || n < 24 || string(buf[:4]) != "2TEG" {
+		if !remote.IP.Equal(camAddr.IP) {
+			// Not the direct camera path. Count media that the camera pushes
+			// through the vendor cloud relay so it is visible in STATUS.
+			if isRelayedMedia(buf[:n]) {
+				stRelayPkts++
+				stRelayBytes += n
+				totRelayPkts++
+				totRelayBytes += n
+			} else {
+				stOther++
+			}
 			continue
 		}
-		if binary.LittleEndian.Uint16(buf[4:6]) != 3 {
+		if n < 24 || string(buf[:4]) != "2TEG" {
+			continue
+		}
+		if typ := binary.LittleEndian.Uint16(buf[4:6]); typ != 3 {
+			if ctrlLogged < 20 {
+				ctrlLogged++
+				dbg("RX controle: tipo=%d len=%d hex=%x", typ, n, buf[:minInt(n, 40)])
+			}
 			continue
 		}
 
@@ -673,13 +757,15 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 				for i, sample := range pcm {
 					mulaw[i] = linearToMuLaw(sample)
 				}
-				pkts, encErr := audioEncoder.Encode(mulaw)
+				media.syncAudioClock()
+				pkts, encErr := media.audioEncoder.Encode(mulaw)
 				if encErr == nil {
 					for _, pkt := range pkts {
-						pkt.Timestamp += audioTimestamp
+						pkt.Timestamp += media.audioTS
 						_ = media.stream.WritePacketRTP(media.audioMedia, pkt)
 					}
-					audioTimestamp += uint32(len(mulaw))
+					media.audioTS += uint32(len(mulaw))
+					stAudio++
 				}
 			}
 			sendAck(frameIndex)
@@ -743,9 +829,9 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 							_, _ = media.dump.Write(annexb)
 						}
 
-						pkts, encErr := videoEncoder.Encode(au)
+						pkts, encErr := media.videoEncoder.Encode(au)
 						if encErr == nil {
-							ts := videoTime.Encode(time.Since(sessionStart))
+							ts := media.videoTime.Encode(time.Since(media.start))
 							for _, pkt := range pkts {
 								pkt.Timestamp = ts
 								_ = media.stream.WritePacketRTP(media.videoMedia, pkt)
@@ -753,7 +839,13 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 
 							wasStale := time.Since(lastGoodVideo) > 2*time.Second
 							lastGoodVideo = time.Now()
-							if wasStale {
+							stVideo++
+							totVideo++
+							if firstVideo.IsZero() {
+								firstVideo = lastGoodVideo
+								log.Printf("MEDIA: primeiro H264 publicado %s apos o inicio da sessao",
+									firstVideo.Sub(sessionBegin).Round(100*time.Millisecond))
+							} else if wasStale {
 								log.Printf("MEDIA: H264 voltou a ser publicado")
 							}
 						}
@@ -770,17 +862,8 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 		for id, fr := range frames {
 			if fr.created.Before(cutoff) {
 				delete(frames, id)
+				stIncomplete++
 			}
-		}
-
-		if time.Since(lastStatus) > 10*time.Second {
-			log.Printf("STATUS: ultimo H264 valido ha %s; pendingFrames=%d",
-				time.Since(lastGoodVideo).Round(time.Second), len(frames))
-			lastStatus = time.Now()
-		}
-
-		if time.Since(lastGoodVideo) > cfg.mediaTimeout {
-			return fmt.Errorf("sem H264 valido por %s", time.Since(lastGoodVideo).Round(time.Second))
 		}
 	}
 }
@@ -794,9 +877,11 @@ func main() {
 	var passwordHash string
 	var deviceUID string
 	var camIDText string
+	var clientIDText string
 	var cloudHost string
 	var mediaTimeoutSec int
 	var reconnectDelaySec int
+	var reconnectMaxSec int
 
 	flag.StringVar(&camIP, "ip", "172.16.0.221", "camera IP")
 	flag.IntVar(&streamPort, "stream-port", 0, "camera proprietary UDP stream port (0 = auto-discover on every reconnect)")
@@ -807,13 +892,20 @@ func main() {
 	flag.StringVar(&deviceUID, "uid", "TKB7E73-7DCD145AC932-0677A0", "iWFCam device UID")
 	flag.StringVar(&camIDText, "cam-id", "0x00468e3f", "camera cloud ID")
 	flag.StringVar(&cloudHost, "cloud", "cloud.ismartol.com:10102", "iWFCam cloud rendezvous host")
-	flag.IntVar(&mediaTimeoutSec, "media-timeout", 15, "seconds without a valid H264 frame before an internal P2P reconnect")
-	flag.IntVar(&reconnectDelaySec, "reconnect-delay", 3, "seconds between internal reconnect attempts")
+	flag.StringVar(&clientIDText, "client-id", "0x00108a82", "iWFCam cloud client ID (default: the ID captured from the app)")
+	flag.IntVar(&mediaTimeoutSec, "media-timeout", 8, "seconds without a valid H264 frame before an internal P2P reconnect")
+	flag.IntVar(&reconnectDelaySec, "reconnect-delay", 3, "seconds before the first internal reconnect attempt")
+	flag.IntVar(&reconnectMaxSec, "reconnect-max", 60, "maximum seconds between reconnect attempts (the delay doubles after each failed or short session)")
+	flag.BoolVar(&debugLog, "debug", false, "verbose protocol trace (per-packet lines and hex dumps)")
 	flag.Parse()
 
 	camID, err := parseUint32Auto(camIDText)
 	if err != nil {
 		log.Fatalf("cam-id invalido: %v", err)
+	}
+	clientID, err := parseUint32Auto(clientIDText)
+	if err != nil || clientID == 0 {
+		log.Fatalf("client-id invalido: %q", clientIDText)
 	}
 	if mediaTimeoutSec < 5 {
 		mediaTimeoutSec = 5
@@ -821,8 +913,11 @@ func main() {
 	if reconnectDelaySec < 1 {
 		reconnectDelaySec = 1
 	}
+	if reconnectMaxSec < reconnectDelaySec {
+		reconnectMaxSec = reconnectDelaySec
+	}
 
-	log.Printf("IWFCam H264 bridge V18 multi-path self-healing: camera=%s", camIP)
+	log.Printf("IWFCam H264 bridge V19 multi-path self-healing: camera=%s", camIP)
 
 	server := &gortsplib.Server{RTSPAddress: ":" + rtspPort}
 	handler := &serverHandler{}
@@ -851,13 +946,30 @@ func main() {
 		defer dump.Close()
 	}
 
+	videoEncoder, err := videoFormat.CreateEncoder()
+	if err != nil {
+		log.Fatalf("video encoder: %v", err)
+	}
+	audioEncoder, err := audioFormat.CreateEncoder()
+	if err != nil {
+		log.Fatalf("audio encoder: %v", err)
+	}
+	videoTime := &rtptime.Encoder{ClockRate: videoFormat.ClockRate()}
+	if err := videoTime.Initialize(); err != nil {
+		log.Fatalf("rtptime: %v", err)
+	}
+
 	media := &rtspRuntime{
-		stream:      stream,
-		videoMedia:  videoMedia,
-		audioMedia:  audioMedia,
-		videoFormat: videoFormat,
-		audioFormat: audioFormat,
-		dump:        dump,
+		stream:       stream,
+		videoMedia:   videoMedia,
+		audioMedia:   audioMedia,
+		videoFormat:  videoFormat,
+		audioFormat:  audioFormat,
+		dump:         dump,
+		videoEncoder: videoEncoder,
+		audioEncoder: audioEncoder,
+		videoTime:    videoTime,
+		start:        time.Now(),
 	}
 
 	cfg := bridgeConfig{
@@ -867,13 +979,22 @@ func main() {
 		passwordHash: passwordHash,
 		deviceUID:    deviceUID,
 		camID:        camID,
+		clientID:     clientID,
 		cloudHost:    cloudHost,
 		mediaTimeout: time.Duration(mediaTimeoutSec) * time.Second,
 	}
 
 	log.Printf("RTSP: rtsp://127.0.0.1:%s/cam", rtspPort)
 	log.Printf("RECOVERY: RTSP fica ativo; somente a sessao camera/P2P sera renegociada")
-	log.Printf("RECOVERY: media-timeout=%ds reconnect-delay=%ds", mediaTimeoutSec, reconnectDelaySec)
+	log.Printf("RECOVERY: media-timeout=%ds reconnect-delay=%ds reconnect-max=%ds", mediaTimeoutSec, reconnectDelaySec, reconnectMaxSec)
+
+	// A session that published H264 for at least this long counts as healthy
+	// and resets the backoff. Shorter sessions (camera unreachable, or another
+	// client repeatedly taking the camera) make the bridge retry less often.
+	const healthySession = 60 * time.Second
+	baseDelay := time.Duration(reconnectDelaySec) * time.Second
+	maxDelay := time.Duration(reconnectMaxSec) * time.Second
+	failures := 0
 
 	stop := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
@@ -895,7 +1016,7 @@ func main() {
 		attempt++
 		log.Printf("SESSION: iniciando/renegociando #%d", attempt)
 
-		err := runCameraSession(cfg, media, stop)
+		healthy, err := runCameraSession(cfg, media, stop)
 		if err != nil {
 			select {
 			case <-stop:
@@ -906,11 +1027,17 @@ func main() {
 			log.Printf("RECOVERY: sessao caiu: %v", err)
 		}
 
-		log.Printf("RECOVERY: tentando novamente em %ds; RTSP continua na porta %s", reconnectDelaySec, rtspPort)
+		if healthy >= healthySession {
+			failures = 0
+		}
+		failures++
+		delay := backoffDelay(baseDelay, maxDelay, failures)
+
+		log.Printf("RECOVERY: tentando novamente em %s (quedas seguidas=%d); RTSP continua na porta %s", delay, failures, rtspPort)
 		select {
 		case <-stop:
 			return
-		case <-time.After(time.Duration(reconnectDelaySec) * time.Second):
+		case <-time.After(delay):
 		}
 	}
 }

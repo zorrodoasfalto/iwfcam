@@ -1,8 +1,48 @@
-# IWFCam JT-B9 RTSP Bridge V18
+# IWFCam JT-B9 RTSP Bridge V19
 
-V18 keeps the V17 self-healing RTSP server and fixes the P2P reconnect path.
+V19 keeps the V18 protocol flow and makes recovery faster, quieter and easier to diagnose.
 
-## What changed
+## What changed in V19
+
+- **Continuous RTP across reconnects.** The RTP encoders and clocks are created once per
+  process, so RTSP clients keep the same SSRC, sequence numbers and a monotonic timestamp
+  while the camera session is renegotiated. Audio timestamps follow the same clock.
+- **Faster recovery.** `--media-timeout` now defaults to 8s (was 15s) and the cloud setup
+  stops waiting as soon as the authoritative server has answered (~2s instead of ~4.5s).
+  A single drop costs about 13s without video instead of about 22s.
+- **Backoff.** The retry delay starts at `--reconnect-delay` and doubles after each failed
+  or short session, up to `--reconnect-max` (60s). A session that published H264 for 60s
+  resets it. This stops the bridge from registering in the cloud every few seconds during
+  a long outage, and from fighting forever with another client that takes the camera.
+- **Watchdog cannot be starved.** The H264 timeout is checked on every loop iteration, not
+  only when the socket is idle or a video packet arrives.
+- **Cloud relay visibility.** Media that the camera pushes through the vendor cloud relay
+  is counted and shown in `STATUS` and in the per-session summary.
+- **Quiet logs.** Per-packet lines and hex dumps only appear with `--debug`. A normal
+  reconnect logs about a dozen lines.
+- **Cloud session validation.** A session packet is only accepted if it is for this camera
+  ID and has a plausible public endpoint; a preflight session must also echo our client ID.
+  A bogus reply now fails fast with `sem sessao cloud valida` instead of costing a full
+  handshake cycle.
+- **`--client-id`.** The cloud client ID is a flag (default: the ID captured from the app).
+  The cloud rejects IDs it does not know, so only a real ID from another app account works.
+
+The camera serves one session per client ID: whoever connects last takes the stream. Do not
+run a second bridge or open the app with the same account while recording.
+
+`STATUS` line, every 10s:
+
+```text
+STATUS: 25.0 fps; quadros=250 incompletos=0 audio=80; relay nuvem=0 pkts/0 KB; outros=2; ultimo H264 ha 0s
+```
+
+Install log rotation once on the server:
+
+```bash
+pm2 install pm2-logrotate
+```
+
+## What changed in V18
 
 The working iWFCam capture shows this order:
 
@@ -48,19 +88,19 @@ pm2 logs iwfcam-1 --lines 100
 rtsp://192.168.1.12:7554/cam
 ```
 
-## Expected V18 logs
+## Expected logs
 
 A normal LAN recovery should contain lines like:
 
 ```text
-CLOUD: relay bootstrap V18 ...
+CLOUD: cmd6 recebido; relay bootstrap enviado antes do P2P direto (relayID=...)
 P2P[LAN]: tentando endpoint 192.168.2.3:xxxxx
-P2P[LAN] RX: ... stage=1 counter=9
 P2P[LAN]: stage2/counter=... => sessao estabelecida
 P2P: handshake concluido; endpoint ativo=...
+MEDIA: primeiro H264 publicado ...
 ```
 
-If LAN fails, V18 automatically continues with:
+If LAN fails, the bridge automatically continues with:
 
 ```text
 P2P: LAN nao respondeu; fallback automatico para camPublic=...
