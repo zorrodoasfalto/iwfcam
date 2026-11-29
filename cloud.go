@@ -169,6 +169,71 @@ func validateCloudSession(s cloudSession, camID uint32) error {
 	return nil
 }
 
+// cloudIdentity remembers which cloud server serves the camera and the client
+// ID that server assigned to it. The camera can move to another cloud server
+// when it reboots, and each server assigns its own client ID, so this is
+// rediscovered on every session and the last known value is kept as fallback.
+type cloudIdentity struct {
+	clientID uint32
+	server   string
+}
+
+// discoverCloudHome asks every cloud server, from a throwaway socket, which
+// one currently serves the camera and with which client ID.
+//
+// Observed REG replies (1TEG cmd=2):
+//   - the server that serves the camera answers with the short form
+//     (100 bytes, no session block) carrying the camera ID and the client ID
+//     it assigned to this camera;
+//   - the other servers answer with a zeroed reply, or with the long form
+//     (168 bytes) carrying their own client ID and a bogus endpoint
+//     (camPublic=255.0.0.0:65280).
+//
+// Seen for camera 1 on 47.251.51.63 (0x00108a82), camera 2 on 47.251.51.63
+// (0x0010d850) and camera 1 after a reboot on 8.216.32.7 (0x00114b2f).
+func discoverCloudHome(host, uid string, camID uint32, hash string, localIP net.IP) (*net.UDPAddr, uint32, error) {
+	cands := cloudCandidates(host)
+	if len(cands) == 0 {
+		return nil, 0, fmt.Errorf("nenhum servidor cloud resolvido")
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.Close()
+
+	req, err := buildCloudRegister(localIP, conn.LocalAddr().(*net.UDPAddr).Port, camID, uid, hash)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, a := range cands {
+		_, _ = conn.WriteToUDP(req, a)
+	}
+
+	buf := make([]byte, 4096)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	replies := 0
+	for replies < len(cands) && time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(deadline)
+		n, remote, e := conn.ReadFromUDP(buf)
+		if e != nil {
+			break
+		}
+		p := buf[:n]
+		if n < 20 || string(p[:4]) != "1TEG" || binary.LittleEndian.Uint16(p[4:6]) != 2 {
+			continue
+		}
+		replies++
+		cid := binary.LittleEndian.Uint32(p[8:12])
+		rcam := binary.LittleEndian.Uint32(p[16:20])
+		dbg("CLOUD HOME RX: %s len=%d clientID=0x%08x camID=0x%08x", remote, n, cid, rcam)
+		if n < 160 && cid != 0 && rcam == camID {
+			return &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port}, cid, nil
+		}
+	}
+	return nil, 0, fmt.Errorf("nenhum servidor reconheceu a camera (%d de %d responderam)", replies, len(cands))
+}
+
 // isRelayedMedia reports whether p is a cloud relay packet (1TEG cmd=9) that
 // carries a camera media packet (inner 2TEG type=3), i.e. audio/video that
 // travelled through the vendor cloud instead of the direct path.

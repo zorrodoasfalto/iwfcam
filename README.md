@@ -24,7 +24,13 @@ V19 keeps the V18 protocol flow and makes recovery faster, quieter and easier to
   ID and has a plausible public endpoint; a preflight session must also echo our client ID.
   A bogus reply now fails fast with `sem sessao cloud valida` instead of costing a full
   handshake cycle.
-- **`--client-id`.** The cloud client ID is a flag (default: the ID captured from the app).
+- **Cloud server discovery.** A camera can move to another vendor cloud server when it
+  reboots, and each server assigns its own client ID. Every session now asks all cloud
+  servers (from a throwaway socket) which one serves the camera: that server answers the
+  registration with a short reply carrying the client ID it assigned; the others answer
+  with a zeroed reply or a bogus session. The bridge then uses that client ID, and logs
+  `CLOUD: camera atendida por <server> com clientID=...` whenever it changes.
+- **`--client-id`.** Only a fallback now, used when discovery fails. The cloud client ID is a flag (default: the ID captured from the app).
   The cloud rejects IDs it does not know, so only a real ID from another app account works.
 
 The camera serves one session per client ID: whoever connects last takes the stream. Do not

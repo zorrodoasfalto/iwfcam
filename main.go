@@ -295,7 +295,7 @@ func discoverCameraPort(camIP string) (int, error) {
 // runCameraSession runs one camera/P2P session until it fails or stop closes.
 // It returns for how long the session actually published H264, which the
 // caller uses to decide between a quick retry and a backoff.
-func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}) (time.Duration, error) {
+func runCameraSession(cfg bridgeConfig, media *rtspRuntime, ident *cloudIdentity, stop <-chan struct{}) (time.Duration, error) {
 	cameraPort := cfg.streamPort
 	if cameraPort == 0 {
 		p, err := discoverCameraPort(cfg.camIP)
@@ -341,12 +341,25 @@ func runCameraSession(cfg bridgeConfig, media *rtspRuntime, stop <-chan struct{}
 		sendPacket("connect prime #2", connectReq)
 	}
 
+	// Find which cloud server serves the camera right now and the client ID
+	// it assigned. Falls back to the last known (or configured) client ID.
+	if home, cid, err := discoverCloudHome(cfg.cloudHost, cfg.deviceUID, cfg.camID, cfg.passwordHash, net.ParseIP(localIP)); err == nil {
+		if cid != ident.clientID || home.IP.String() != ident.server {
+			log.Printf("CLOUD: camera atendida por %s com clientID=0x%08x (antes: servidor=%q clientID=0x%08x)",
+				home.IP, cid, ident.server, ident.clientID)
+		}
+		ident.clientID = cid
+		ident.server = home.IP.String()
+	} else {
+		log.Printf("CLOUD: descoberta do servidor da camera falhou (%v); usando clientID=0x%08x", err, ident.clientID)
+	}
+
 	sess, err := cloudSetup(
 		conn,
 		net.ParseIP(localIP),
 		actualLocalPort,
 		cfg.camID,
-		cfg.clientID,
+		ident.clientID,
 		cfg.deviceUID,
 		cfg.passwordHash,
 		cfg.cloudHost,
@@ -892,7 +905,7 @@ func main() {
 	flag.StringVar(&deviceUID, "uid", "TKB7E73-7DCD145AC932-0677A0", "iWFCam device UID")
 	flag.StringVar(&camIDText, "cam-id", "0x00468e3f", "camera cloud ID")
 	flag.StringVar(&cloudHost, "cloud", "cloud.ismartol.com:10102", "iWFCam cloud rendezvous host")
-	flag.StringVar(&clientIDText, "client-id", "0x00108a82", "iWFCam cloud client ID (default: the ID captured from the app)")
+	flag.StringVar(&clientIDText, "client-id", "0x00108a82", "fallback iWFCam cloud client ID, used only when the cloud server serving the camera cannot be discovered")
 	flag.IntVar(&mediaTimeoutSec, "media-timeout", 8, "seconds without a valid H264 frame before an internal P2P reconnect")
 	flag.IntVar(&reconnectDelaySec, "reconnect-delay", 3, "seconds before the first internal reconnect attempt")
 	flag.IntVar(&reconnectMaxSec, "reconnect-max", 60, "maximum seconds between reconnect attempts (the delay doubles after each failed or short session)")
@@ -996,6 +1009,9 @@ func main() {
 	maxDelay := time.Duration(reconnectMaxSec) * time.Second
 	failures := 0
 
+	// Starts from --client-id; replaced by what discovery finds each session.
+	ident := &cloudIdentity{clientID: cfg.clientID}
+
 	stop := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -1016,7 +1032,7 @@ func main() {
 		attempt++
 		log.Printf("SESSION: iniciando/renegociando #%d", attempt)
 
-		healthy, err := runCameraSession(cfg, media, stop)
+		healthy, err := runCameraSession(cfg, media, ident, stop)
 		if err != nil {
 			select {
 			case <-stop:
